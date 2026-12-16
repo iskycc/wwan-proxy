@@ -64,10 +64,10 @@ export interface SystemSettings {
     enabled: boolean;
     base_url: string;
     username: string;
-    password: string;
     consecutive_failures: number;
     cooldown: string;
   };
+  vohive_password_set: boolean;
   current_web_listen?: string;
   current_database_path?: string;
   startup_database_path?: string;
@@ -200,5 +200,23 @@ export interface TrafficPoint {
   upload: number;
   download: number;
 }
+export interface TrafficUsage {
+  upload_bytes: number;
+  download_bytes: number;
+}
+export type TrafficRank = TrafficUsage & { label: string };
+export interface TrafficRanking {
+  rows: TrafficRank[];
+  total: TrafficUsage;
+  entries: number;
+  other: boolean;
+}
 export type PageKey =
-  'overview' | 'configuration' | 'performance' | 'logs' | 'events' | 'statistics' | 'settings';
+  | 'overview'
+  | 'configuration'
+  | 'performance'
+  | 'logs'
+  | 'events'
+  | 'statistics'
+  | 'traffic'
+  | 'settings';

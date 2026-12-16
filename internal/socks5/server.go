@@ -18,6 +18,7 @@ import (
 	"wwan-proxy/internal/netrelay"
 	"wwan-proxy/internal/policy"
 	"wwan-proxy/internal/proxyauth"
+	"wwan-proxy/internal/traffic"
 )
 
 var (
@@ -51,6 +52,7 @@ type Server struct {
 	udpLimiter       *policy.Limiter
 	auth             *proxyauth.Verifier
 	metrics          metricCounters
+	traffic          *traffic.Recorder
 }
 
 func New(cfg config.Server, logger *slog.Logger) *Server {
@@ -89,6 +91,11 @@ func NewWithAllLimiters(cfg config.Server, logger *slog.Logger, limiter *policy.
 	s.auth = proxyauth.NewVerifier(cfg.Auth.Users)
 	s.resolver = s.newResolver()
 	return s
+}
+
+// SetTrafficRecorder attaches the manager's recorder before the listener starts.
+func (s *Server) SetTrafficRecorder(recorder *traffic.Recorder) {
+	s.traffic = recorder
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
@@ -647,11 +654,13 @@ func (s *Server) handleConnect(client net.Conn, dst address) error {
 		return err
 	}
 	s.log.Debug("CONNECT", "client", client.RemoteAddr(), "destination", dst.String())
-	return s.relayTCP(client, upstream, s.cfg.IdleTimeout.Value(5*time.Minute))
+	return s.relayTCP(client, upstream, s.cfg.IdleTimeout.Value(5*time.Minute), traffic.Host(dst.Host))
 }
 
-func (s *Server) relayTCP(a, b net.Conn, idle time.Duration) error {
-	return netrelay.Bidirectional(a, b, idle, &s.metrics.tcpUploadBytes, &s.metrics.tcpDownloadBytes)
+func (s *Server) relayTCP(a, b net.Conn, idle time.Duration, target traffic.Label) error {
+	flow := s.traffic.Open(s.cfg.ID, traffic.IP(a.RemoteAddr()), target)
+	defer flow.Close()
+	return netrelay.Bidirectional(a, b, idle, &s.metrics.tcpUploadBytes, &s.metrics.tcpDownloadBytes, flow)
 }
 
 func replyForError(err error) byte {

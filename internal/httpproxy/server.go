@@ -21,6 +21,7 @@ import (
 	"wwan-proxy/internal/netrelay"
 	"wwan-proxy/internal/policy"
 	"wwan-proxy/internal/proxyauth"
+	"wwan-proxy/internal/traffic"
 )
 
 type DialContext func(context.Context, string, string) (net.Conn, error)
@@ -72,6 +73,7 @@ type Server struct {
 	handlerDone  chan struct{}
 	finishOnce   sync.Once
 	metrics      metricCounters
+	traffic      *traffic.Recorder
 }
 
 func New(cfg config.Server, logger *slog.Logger, dial DialContext) *Server {
@@ -113,6 +115,11 @@ func NewWithLimiters(cfg config.Server, logger *slog.Logger, dial DialContext, l
 		MaxHeaderBytes:    1 << 20,
 	}
 	return s
+}
+
+// SetTrafficRecorder attaches the manager's recorder before the listener starts.
+func (s *Server) SetTrafficRecorder(recorder *traffic.Recorder) {
+	s.traffic = recorder
 }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
@@ -341,9 +348,26 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) error {
 	removeHopByHop(out.Header)
 	out.Header.Del("Proxy-Authorization")
 	appendVia(out.Header)
-	if r.Body != nil {
-		out.Body = &countingReadCloser{ReadCloser: r.Body, counter: &s.metrics.uploadBytes}
+	flow := s.traffic.Open(s.cfg.ID, traffic.IP(stringAddress(r.RemoteAddr)), traffic.Host(out.URL.Hostname()))
+	upload, download := flow.Counters()
+	finish := flow.Close
+	if r.Body != nil && r.Body != http.NoBody {
+		body := &countingReadCloser{ReadCloser: r.Body, counter: &s.metrics.uploadBytes, usage: upload}
+		if flow != nil {
+			// An early response can finish before the transport closes the
+			// upload body. Keep the counters registered until both finish.
+			var remaining atomic.Int32
+			remaining.Store(2)
+			finish = func() {
+				if remaining.Add(-1) == 0 {
+					flow.Close()
+				}
+			}
+			body.done = sync.OnceFunc(finish)
+		}
+		out.Body = body
 	}
+	defer finish()
 	resp, err := s.transport.RoundTrip(out)
 	if err != nil {
 		if errors.Is(err, policy.ErrTargetDenied) {
@@ -359,7 +383,7 @@ func (s *Server) handleHTTP(w http.ResponseWriter, r *http.Request) error {
 	appendVia(resp.Header)
 	copyHeader(w.Header(), resp.Header)
 	w.WriteHeader(resp.StatusCode)
-	_, copyErr := io.Copy(&atomicCountingWriter{Writer: w, counter: &s.metrics.downloadBytes}, resp.Body)
+	_, copyErr := io.Copy(&atomicCountingWriter{Writer: w, counter: &s.metrics.downloadBytes, usage: download}, resp.Body)
 	return copyErr
 }
 
@@ -411,7 +435,10 @@ func (s *Server) handleConnect(w http.ResponseWriter, r *http.Request) error {
 	}
 	bufferedClient := &bufferedConn{Conn: client, reader: rw.Reader}
 	s.log.Debug("HTTP CONNECT", "client", r.RemoteAddr, "destination", target)
-	return relayTCP(bufferedClient, upstream, s.cfg.IdleTimeout.Value(5*time.Minute), &s.metrics.uploadBytes, &s.metrics.downloadBytes)
+	host, _, _ := net.SplitHostPort(target)
+	flow := s.traffic.Open(s.cfg.ID, traffic.IP(client.RemoteAddr()), traffic.Host(host))
+	defer flow.Close()
+	return netrelay.Bidirectional(bufferedClient, upstream, s.cfg.IdleTimeout.Value(5*time.Minute), &s.metrics.uploadBytes, &s.metrics.downloadBytes, flow)
 }
 
 func tcpAddress(value string) net.Addr {
@@ -506,6 +533,16 @@ func cloneURL(src *url.URL) *url.URL {
 type countingReadCloser struct {
 	io.ReadCloser
 	counter *atomic.Uint64
+	usage   *atomic.Uint64
+	done    func()
+}
+
+func (r *countingReadCloser) Close() error {
+	err := r.ReadCloser.Close()
+	if r.done != nil {
+		r.done()
+	}
+	return err
 }
 
 // atomicCountingWriter updates metrics for every successful write. This keeps
@@ -513,12 +550,16 @@ type countingReadCloser struct {
 type atomicCountingWriter struct {
 	io.Writer
 	counter *atomic.Uint64
+	usage   *atomic.Uint64
 }
 
 func (w *atomicCountingWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	if n > 0 {
 		w.counter.Add(uint64(n))
+		if w.usage != nil {
+			w.usage.Add(uint64(n))
+		}
 	}
 	return n, err
 }
@@ -526,6 +567,9 @@ func (w *atomicCountingWriter) Write(p []byte) (int, error) {
 func (r *countingReadCloser) Read(p []byte) (int, error) {
 	n, err := r.ReadCloser.Read(p)
 	r.counter.Add(uint64(n))
+	if r.usage != nil {
+		r.usage.Add(uint64(n))
+	}
 	return n, err
 }
 
@@ -540,10 +584,6 @@ func (c *bufferedConn) CloseWrite() error {
 		return closer.CloseWrite()
 	}
 	return nil
-}
-
-func relayTCP(client, upstream net.Conn, idle time.Duration, upload, download *atomic.Uint64) error {
-	return netrelay.Bidirectional(client, upstream, idle, upload, download)
 }
 
 func normalClose(err error) bool {

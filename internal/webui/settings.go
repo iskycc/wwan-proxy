@@ -1,6 +1,7 @@
 package webui
 
 import (
+	"database/sql"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -22,6 +23,7 @@ type settingsResponse struct {
 	CurrentWebListen    string `json:"current_web_listen"`
 	CurrentDatabasePath string `json:"current_database_path"`
 	StartupDatabasePath string `json:"startup_database_path"`
+	VohivePasswordSet   bool   `json:"vohive_password_set"`
 	RestartRequired     bool   `json:"restart_required"`
 }
 
@@ -39,12 +41,42 @@ func (s *Server) getSettings(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 	defer r.Body.Close()
-	var settings config.SystemSettings
+	var req struct {
+		config.SystemSettings
+		Vohive              *config.VohiveSettings `json:"vohive"`
+		ClearVohivePassword bool                   `json:"clear_vohive_password"`
+	}
 	dec := json.NewDecoder(io.LimitReader(r.Body, 64*1024))
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&settings); err != nil {
+	if err := dec.Decode(&req); err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid request: " + err.Error()})
 		return
+	}
+	s.configurationMu.Lock()
+	defer s.configurationMu.Unlock()
+	stored, err := s.store.SystemSettings(r.Context())
+	if err != nil {
+		s.internalError(w, r, "load saved Vohive settings", err)
+		return
+	}
+	settings := req.SystemSettings
+	settings.Vohive = stored.Vohive
+	settings.Vohive.Password = ""
+	if req.Vohive != nil {
+		settings.Vohive = *req.Vohive
+	}
+	switch {
+	case req.ClearVohivePassword:
+		if settings.Vohive.Enabled || settings.Vohive.Password != "" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "关闭 Vohive 并留空密码后才能清除已保存的密码"})
+			return
+		}
+	case settings.Vohive.Password == "" && stored.Vohive.Password != "":
+		if settings.Vohive.BaseURL != stored.Vohive.BaseURL || settings.Vohive.Username != stored.Vohive.Username {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "修改 Vohive 地址或用户名时，请重新输入密码或清除已保存的密码"})
+			return
+		}
+		settings.Vohive.Password = stored.Vohive.Password
 	}
 	settings.DatabasePath = filepath.Clean(settings.DatabasePath)
 	if err := settings.Validate(); err != nil {
@@ -80,13 +112,15 @@ func (s *Server) saveSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	_ = s.store.PruneLogs(r.Context(), time.Now().AddDate(0, 0, -settings.LogRetentionDays))
-	s.log.Info("system settings saved", "remote", clientIP(r), "restart_required", s.settingsResponse(settings).RestartRequired)
-	writeJSON(w, http.StatusOK, s.settingsResponse(settings))
+	response := s.settingsResponse(settings)
+	s.log.Info("system settings saved", "remote", clientIP(r), "restart_required", response.RestartRequired)
+	writeJSON(w, http.StatusOK, response)
 }
 
 func (s *Server) settingsResponse(settings config.SystemSettings) settingsResponse {
-	return settingsResponse{
+	response := settingsResponse{
 		SystemSettings:      settings,
+		VohivePasswordSet:   settings.Vohive.Password != "",
 		CurrentWebListen:    s.http.Addr,
 		CurrentDatabasePath: s.store.Path(),
 		StartupDatabasePath: s.store.BootstrapPath(),
@@ -94,6 +128,8 @@ func (s *Server) settingsResponse(settings config.SystemSettings) settingsRespon
 			filepath.Clean(settings.DatabasePath) != s.startupDatabasePath ||
 			settings.Vohive != s.startupVohive,
 	}
+	response.Vohive.Password = ""
+	return response
 }
 
 type updateAdminRequest struct {
@@ -111,6 +147,8 @@ func (s *Server) updateAdmin(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": "请求格式错误"})
 		return
 	}
+	s.adminMu.Lock()
+	defer s.adminMu.Unlock()
 	admin, err := s.store.Admin(r.Context())
 	if err != nil || bcrypt.CompareHashAndPassword(admin.PasswordHash, []byte(req.CurrentPassword)) != nil {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "当前密码错误"})
@@ -133,12 +171,16 @@ func (s *Server) updateAdmin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if err := s.store.UpdateAdmin(r.Context(), username, hash); err != nil {
+	current := currentSessionHash(r)
+	if err := s.store.UpdateAdmin(r.Context(), username, hash, current); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "当前会话已失效"})
+			return
+		}
 		s.internalError(w, r, "update administrator", err)
 		return
 	}
-	_ = s.store.DeleteOtherSessions(r.Context(), currentSessionHash(r))
-	s.invalidateWebSocketSessionsExcept(currentSessionHash(r))
+	s.invalidateWebSocketSessionsExcept(current)
 	s.log.Warn("administrator credentials updated", "username", username, "remote", clientIP(r))
 	writeJSON(w, http.StatusOK, map[string]string{"username": username})
 }

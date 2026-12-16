@@ -7,10 +7,13 @@ import { bytes } from '../lib/format';
 import MetricCard from '../components/MetricCard';
 import TrafficChart from '../components/TrafficChart';
 
-export default function StatisticsPage({ servers }: { servers: ServerConfig[] }) {
+export default function StatisticsPage({ servers }: { servers?: ServerConfig[] }) {
   const [server, setServer] = useState(0),
     [range, setRange] = useState('24h'),
     [end, setEnd] = useState(() => Date.now());
+  const exits = useQuery<Pick<ServerConfig, 'id' | 'name'>[]>(
+    servers ? null : '/api/stats/servers',
+  );
   const query = new URLSearchParams({
     from: new Date(end - (range === '7d' ? 7 : 1) * 86400000).toISOString(),
     to: new Date(end).toISOString(),
@@ -25,7 +28,7 @@ export default function StatisticsPage({ servers }: { servers: ServerConfig[] })
     heartbeat_healthy: Number(point.heartbeat_healthy),
   }));
   const loading = points.loading || summary.loading,
-    error = points.error || summary.error,
+    error = points.error || summary.error || (!servers && exits.error),
     sum = summary.data;
   return (
     <Space orientation="vertical" size={24} className="full-width">
@@ -41,7 +44,10 @@ export default function StatisticsPage({ servers }: { servers: ServerConfig[] })
             className="statistics-select"
             options={[
               { value: 0, label: '全部出口' },
-              ...servers.map((server) => ({ value: server.id!, label: server.name })),
+              ...(servers ?? exits.data ?? []).map((server) => ({
+                value: server.id!,
+                label: server.name,
+              })),
             ]}
           />
           <Segmented
@@ -62,6 +68,7 @@ export default function StatisticsPage({ servers }: { servers: ServerConfig[] })
               setEnd(Date.now());
               points.refresh();
               summary.refresh();
+              if (!servers) exits.refresh();
             }}
           >
             刷新统计

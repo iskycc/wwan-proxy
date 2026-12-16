@@ -17,7 +17,7 @@ Linux 多出口 SOCKS5、HTTP/HTTPS Proxy 服务与管理面板。每个代理�
 - SQLite 持久化配置、结构化日志、错误和心跳状态
 - 首次访问初始化管理员；代理凭据使用 bcrypt-sha256、管理员密码使用 bcrypt 哈希存储，并提供持久化登录会话
 - React + TypeScript + Ant Design 响应式 WebUI，支持手机、桌面和大屏布局，以及浅色、深色和跟随系统主题
-- 通过会话认证 WebSocket 实时推送 SOCKS5、HTTP/HTTPS、UDP 会话数与流量，以及 GC live heap、系统内存和 goroutine 指标；断线自动退避重连
+- 通过会话认证 WebSocket 实时推送 SOCKS5、HTTP/HTTPS、UDP 会话数与流量，以及 GC live heap、系统内存和 goroutine 指标；推送中断时自动退避重连，并通过 HTTP 定时刷新总览
 - 配置热应用、实例启停、日志搜索、会话管理和故障原因展示
 - WebUI 管理系统设置、管理员凭据、登录设备和数据库迁移
 - WebUI 可检查最新 GitHub Release，并通过本机受限的特权代理完成校验、安装、回滚和服务重启
@@ -447,6 +447,10 @@ WebUI 使用以下同源接口：
 | `POST` | `/api/sessions/revoke-others` | 撤销当前浏览器之外的会话 |
 | `GET` | `/api/ws` | WebSocket 实时推送配置、状态、心跳和性能总览 |
 | `GET` | `/api/overview` | 配置、状态、心跳和性能总览 |
+| `GET` | `/api/stats/servers` | 查询历史统计可选的出口 |
+| `GET` | `/api/stats` | 按分钟、小时或天查询出口统计，省略 `server_id` 时合并各出口 |
+| `GET` | `/api/stats/summary` | 查询同一时间范围的流量、成功率与连接峰值 |
+| `GET` | `/api/traffic` | 查询按客户端 IP 或目标网站汇总的代理流量 |
 | `GET` | `/api/interfaces` | 查询本机物理/虚拟网口、MTU、flags 和地址 |
 | `GET/POST` | `/api/servers` | 查询或创建配置 |
 | `PUT/DELETE` | `/api/servers/{id}` | 修改或删除配置 |
@@ -454,7 +458,15 @@ WebUI 使用以下同源接口：
 | `GET` | `/api/logs` | 查询 SQLite 日志 |
 | `GET` | `/api/health` | 管理服务健康状态 |
 
-除健康检查和认证接口外，所有 `/api/*` 接口都要求有效登录会话。修改类请求和 WebSocket 握手还会执行同源校验。WebUI 的动态总览只使用 `/api/ws`，`/api/overview` 保留供兼容与诊断使用，不参与页面轮询。
+除健康检查和认证接口外，所有 `/api/*` 接口都要求有效登录会话。修改类请求和 WebSocket 握手还会执行同源校验。WebUI 通过 `/api/ws` 接收总览。首次等待 2.5 秒、推送中断 10 秒或连接断开时，页面改用 `/api/overview` 刷新，每次完成后间隔 5 秒再请求。收到有效推送后即停止轮询。历史统计可直接通过 HTTP 加载。
+
+“全部出口”的流量按时间段相加。连接峰值取各分钟出口连接数之和的最大值，同一出口在一分钟内重启时取该出口的最大采样值。摘要中的 `total_buckets` 是有采样的分钟数，`healthy_buckets` 是至少一个所选出口心跳健康的分钟数。
+
+WebUI 的「流量排行」按出口和时间范围展示来源 IP 与目标网站的上传、下载和总流量。使用代理连接对端的 IP 统计来源，使用 SOCKS5 CONNECT、普通 HTTP 和 HTTPS CONNECT 请求中的目标域名或 IP 统计网站。UDP 和 SOCKS5 BIND 以实际转发对端的 IP 统计目标。普通 HTTP 计量请求和响应正文，TCP 隧道计量转发的字节，UDP 计量数据报负载。
+
+明细从启用此版本开始采集，每 15 秒批量写入 SQLite，按小时保留最近 7 天。超过每小时明细上限的流量计入「其他」。接口支持 `group=source|destination`、`range=hour|24h|7d` 和可选的 `server_id`，返回按总流量排列的前 50 项及所选范围的总计。
+
+系统设置接口 `/api/settings` 在读取和保存后通过 `vohive_password_set` 表示是否已保存密码。保存时，`vohive.password` 留空会保留同一地址和用户名的密码，填写新值可以替换。关闭 Vohive 后可发送 `clear_vohive_password: true` 清除密码。
 
 配置响应把每个 `auth.users` 密码返回为空字符串，并在 `auth.password_unchanged` 数组中列出对应用户名。更新时原样回传空值和该数组即可保留旧密码；不在数组中的值一律作为新字面密码重新哈希，因此 `"********"` 也可以是真实密码。为兼容旧客户端，仅当请求省略 `password_unchanged`（或传 `null`）时，八个星号仍解释为旧版“保持不变”标记。新客户端应始终显式发送数组，例如：
 

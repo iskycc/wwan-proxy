@@ -39,12 +39,16 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Install browser for UI tests
+      - name: Install browsers for UI tests
         working-directory: web
-        run: npx playwright install --with-deps chromium
+        run: npx playwright install --with-deps chromium firefox webkit
 
       - name: Run browser regression tests
         run: npm test --prefix web
+
+      - name: Verify selects and reduced motion across browser engines and mobile viewports
+        working-directory: web
+        run: npx playwright test --config playwright.select.config.ts --project=firefox --project=webkit --project=mobile-chromium --project=mobile-webkit
 
       - name: Verify UI against Go and SQLite
         run: npm run test:integration --prefix web

@@ -17,6 +17,7 @@ export default defineConfig({
   },
   webServer: {
     command: 'node tests/go-server.mjs',
+    gracefulShutdown: { signal: 'SIGTERM', timeout: 10000 },
     url: 'http://127.0.0.1:4180/api/health',
     timeout: 120000,
     reuseExistingServer: false,

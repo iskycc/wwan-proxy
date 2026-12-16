@@ -57,10 +57,29 @@ func (s *Store) CreateAdmin(ctx context.Context, username string, passwordHash [
 	return tx.Commit()
 }
 
-func (s *Store) UpdateAdmin(ctx context.Context, username string, passwordHash []byte) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE admin_users SET username=?,password_hash=?,updated_at=? WHERE id=1`,
-		username, passwordHash, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
+func (s *Store) UpdateAdmin(ctx context.Context, username string, passwordHash []byte, keepTokenHash string) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.ExecContext(ctx, `UPDATE admin_users SET username=?,password_hash=?,updated_at=? WHERE id=1
+		AND EXISTS(SELECT 1 FROM web_sessions WHERE token_hash=?)`,
+		username, passwordHash, time.Now().UTC().Format(time.RFC3339Nano), keepTokenHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return sql.ErrNoRows
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM web_sessions WHERE token_hash<>?`, keepTokenHash); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateSession(ctx context.Context, tokenHash, remoteAddr, userAgent string, expires time.Time) error {

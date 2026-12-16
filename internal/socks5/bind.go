@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"wwan-proxy/internal/policy"
+	"wwan-proxy/internal/traffic"
 )
 
 type bindPeerConstraint struct {
@@ -87,7 +88,7 @@ func (s *Server) handleBindContext(parent context.Context, client net.Conn, requ
 		return err
 	}
 	s.log.Debug("BIND", "client", client.RemoteAddr(), "peer", peer.RemoteAddr())
-	return s.relayTCP(client, peer, s.cfg.IdleTimeout.Value(5*time.Minute))
+	return s.relayTCP(client, peer, s.cfg.IdleTimeout.Value(5*time.Minute), traffic.IP(peer.RemoteAddr()))
 }
 
 func (s *Server) resolveBindPeer(ctx context.Context, requested address) (bindPeerConstraint, string, error) {

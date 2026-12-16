@@ -31,13 +31,13 @@ npm test
 npm run test:integration
 ```
 
-模拟测试运行构建后的页面，使用与 Go 服务一致的 CSP 和模拟 API/WebSocket，覆盖初始化、登录、会话失效、出口操作、凭据保留、Vohive 首次回显、实时更新期间的编辑草稿、日志与统计、系统设置、更新网口，以及手机导航和主题。
+模拟测试运行构建后的页面，使用与 Go 服务一致的 CSP 和模拟 API/WebSocket，覆盖初始化、登录、会话失效、出口操作、凭据保留、Vohive 首次回显、推送中断时的 HTTP 刷新、实时更新期间的编辑草稿、日志与统计、系统设置、更新网口，以及手机导航和主题。
 
 `tests/layout.spec.ts` 逐页检查 320、390、768、1024、1440 和 2560px 布局，并覆盖深色主题、长连接名称、IPv6、大数值、长错误、登录设备和确认弹窗。连接编辑的六个分组还会在手机横屏下检查底部按钮、动态输入行，以及跨分组的验证错误定位。手机连接、日志和事件采用纵向列表，桌面保留表格与可调整的分页。
 
 账户菜单通过点击或键盘打开，完整用户名在菜单内显示。指标卡使用原生 `title` 提示完整数值，悬停时不创建额外浮层。`tests/hover.spec.ts` 在可见滚动条、浅色和深色主题下，验证持续实时更新期间的悬停布局稳定性，以及账户菜单的打开、关闭和退出登录。
 
-`tests/select.spec.ts` 使用实际坐标点击下拉框，检查菜单出现在视口内、实时更新期间保持打开，以及选择后筛选请求和表单联动正常。默认测试覆盖窄屏、桌面和系统减少动画偏好；跨浏览器配置还覆盖 Firefox、WebKit 和模拟手机触摸：
+`tests/select.spec.ts` 使用实际坐标点击下拉框，检查菜单出现在视口内、实时更新期间保持打开，以及选择后筛选请求和表单联动正常。默认测试覆盖窄屏、桌面和系统减少动画偏好；发布前还会验证 Firefox、WebKit 和模拟手机触摸。可在本地运行相同用例。
 
 ```bash
 npx playwright install chromium firefox webkit
@@ -71,7 +71,7 @@ PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH=/usr/bin/google-chrome npm test
 
 - `src/pages/`：总览、连接、性能、日志、Vohive 事件、历史统计和系统设置。
 - `src/components/`：登录、出口编辑、系统与管理员表单、登录设备、程序更新和图表等 Ant Design 组件。
-- `src/hooks/`：会话生命周期、API 查询、WebSocket 重连和最近五分钟吞吐采样。
+- `src/hooks/`：会话生命周期、API 查询、WebSocket 重连、HTTP 回退和最近五分钟吞吐采样。
 - `src/lib/`：API、表单序列化、指标格式化和事件摘要。
 - `tests/`：生产静态资源服务器、API/WebSocket fixture 和浏览器回归。
 

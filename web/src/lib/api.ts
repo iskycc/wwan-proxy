@@ -15,7 +15,12 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   });
   if (!response.ok) {
     const body = await response.json().catch(() => ({}));
-    if (response.status === 401 && !path.startsWith('/api/auth/') && path !== '/api/admin') {
+    if (
+      response.status === 401 &&
+      !options.signal?.aborted &&
+      !path.startsWith('/api/auth/') &&
+      path !== '/api/admin'
+    ) {
       window.dispatchEvent(new Event('session-expired'));
     }
     throw new APIError(body.error || '请求失败（HTTP ' + response.status + '）', response.status);

@@ -246,7 +246,7 @@ type VohiveSettings struct {
 	Enabled             bool     `json:"enabled"`
 	BaseURL             string   `json:"base_url"`
 	Username            string   `json:"username"`
-	Password            string   `json:"password"`
+	Password            string   `json:"password,omitempty"`
 	ConsecutiveFailures int      `json:"consecutive_failures"`
 	Cooldown            Duration `json:"cooldown"`
 }

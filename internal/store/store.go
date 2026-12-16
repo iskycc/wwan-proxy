@@ -18,6 +18,7 @@ import (
 
 type Store struct {
 	db               *sql.DB
+	trafficReader    *sql.DB
 	path             string
 	bootstrapPath    string
 	webListenDefault string
@@ -114,7 +115,8 @@ func openAt(path string) (*Store, error) {
 	if err := os.Chmod(path, 0600); err != nil {
 		return nil, fmt.Errorf("restrict database permissions: %w", err)
 	}
-	db, err := sql.Open("sqlite3", "file:"+filepath.ToSlash(path)+"?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on")
+	uri := "file:" + filepath.ToSlash(path)
+	db, err := sql.Open("sqlite3", uri+"?_busy_timeout=5000&_journal_mode=WAL&_foreign_keys=on")
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +130,16 @@ func openAt(path string) (*Store, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	// WAL permits the ranking to read while the primary connection serves
+	// heartbeats and settings. Open a connection only when a ranking is queried.
+	reader, err := sql.Open("sqlite3", uri+"?mode=ro&_busy_timeout=5000")
+	if err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open read-only traffic database: %w", err)
+	}
+	reader.SetMaxOpenConns(1)
+	reader.SetMaxIdleConns(0)
+	s.trafficReader = reader
 	return s, nil
 }
 
@@ -140,7 +152,10 @@ func restrictSQLitePermissions(path string) error {
 	return nil
 }
 
-func (s *Store) Close() error          { return s.db.Close() }
+func (s *Store) Close() error {
+	return errors.Join(s.trafficReader.Close(), s.db.Close())
+}
+
 func (s *Store) Path() string          { return s.path }
 func (s *Store) BootstrapPath() string { return s.bootstrapPath }
 
@@ -269,7 +284,18 @@ CREATE TABLE IF NOT EXISTS server_stats (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_server_stats_server_bucket ON server_stats(server_id, bucket DESC);
-CREATE INDEX IF NOT EXISTS idx_server_stats_bucket ON server_stats(bucket);`
+CREATE INDEX IF NOT EXISTS idx_server_stats_bucket_activity ON server_stats(bucket, server_id, active_connections);
+DROP INDEX IF EXISTS idx_server_stats_bucket;
+CREATE TABLE IF NOT EXISTS traffic_usage (
+  server_id INTEGER NOT NULL REFERENCES server_configs(id) ON DELETE CASCADE,
+  hour INTEGER NOT NULL,
+  dimension INTEGER NOT NULL,
+  label TEXT NOT NULL,
+  upload_bytes INTEGER NOT NULL,
+  download_bytes INTEGER NOT NULL,
+  PRIMARY KEY(server_id, hour, dimension, label)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_traffic_usage_hour ON traffic_usage(hour, dimension);`
 	if _, err := s.db.ExecContext(ctx, schema); err != nil {
 		return fmt.Errorf("migrate sqlite: %w", err)
 	}

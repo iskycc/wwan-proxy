@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"wwan-proxy/internal/config"
+	"wwan-proxy/internal/netrelay"
 )
 
 func TestHTTPForwardingHeadersAndMetrics(t *testing.T) {
@@ -176,7 +177,9 @@ func TestConnectRelayMetricsUpdateBeforeTunnelEnds(t *testing.T) {
 	defer upstream.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- relayTCP(relayClient, relayUpstream, time.Minute, &upload, &download) }()
+	go func() {
+		done <- netrelay.Bidirectional(relayClient, relayUpstream, time.Minute, &upload, &download, nil)
+	}()
 
 	uploadPayload := []byte("connect-upload")
 	go func() { _, _ = client.Write(uploadPayload) }()

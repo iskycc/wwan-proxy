@@ -5,6 +5,7 @@ import {
   Button,
   Card,
   Col,
+  Checkbox,
   Form,
   Input,
   InputNumber,
@@ -19,6 +20,14 @@ import { SaveOutlined } from '@ant-design/icons';
 import { api, errorMessage, jsonBody } from '../lib/api';
 import type { SystemSettings } from '../types';
 
+type SettingsInput = Pick<
+  SystemSettings,
+  'web_listen' | 'database_path' | 'log_level' | 'log_retention_days' | 'session_lifetime'
+> & {
+  vohive: SystemSettings['vohive'] & { password?: string };
+  clear_vohive_password: boolean;
+};
+
 export default function SystemSettingsForm({
   settings,
   onSaved,
@@ -26,10 +35,16 @@ export default function SystemSettingsForm({
   settings: SystemSettings;
   onSaved: (settings: SystemSettings) => Promise<void>;
 }) {
-  const [form] = Form.useForm<SystemSettings>(),
+  const [form] = Form.useForm<SettingsInput>(),
     [busy, setBusy] = useState(false),
     [error, setError] = useState('');
   const enabled = Form.useWatch(['vohive', 'enabled'], form);
+  const baseURL = Form.useWatch(['vohive', 'base_url'], form);
+  const username = Form.useWatch(['vohive', 'username'], form);
+  const keepPassword =
+    settings.vohive_password_set &&
+    baseURL === settings.vohive.base_url &&
+    username === settings.vohive.username;
   const { message } = App.useApp();
   useEffect(() => {
     form.setFieldsValue({
@@ -38,7 +53,8 @@ export default function SystemSettingsForm({
       log_level: settings.log_level,
       log_retention_days: settings.log_retention_days,
       session_lifetime: settings.session_lifetime,
-      vohive: { ...settings.vohive },
+      vohive: { ...settings.vohive, password: '' },
+      clear_vohive_password: false,
     });
   }, [settings, form]);
   const save = async () => {
@@ -46,9 +62,14 @@ export default function SystemSettingsForm({
     setError('');
     try {
       const value = form.getFieldsValue(true);
+      const clearPassword = !value.vohive.enabled && value.clear_vohive_password;
       const result = await api<SystemSettings>('/api/settings', {
         method: 'PUT',
-        ...jsonBody(value),
+        ...jsonBody({
+          ...value,
+          clear_vohive_password: clearPassword,
+          vohive: { ...value.vohive, password: clearPassword ? undefined : value.vohive.password },
+        }),
       });
       await onSaved(result);
       message.success(
@@ -158,9 +179,12 @@ export default function SystemSettingsForm({
                 <Form.Item
                   name={['vohive', 'password']}
                   label="Vohive 密码"
-                  rules={[{ required: true }]}
+                  rules={[{ required: !keepPassword, message: '请输入此 Vohive 账户的密码' }]}
                 >
-                  <Input.Password autoComplete="new-password" />
+                  <Input.Password
+                    autoComplete="new-password"
+                    placeholder={keepPassword ? '已设置，留空保留' : '请输入密码'}
+                  />
                 </Form.Item>
               </Col>
             </Row>
@@ -185,6 +209,11 @@ export default function SystemSettingsForm({
               </Col>
             </Row>
           </>
+        )}
+        {!enabled && settings.vohive_password_set && (
+          <Form.Item name="clear_vohive_password" valuePropName="checked">
+            <Checkbox>清除已保存的 Vohive 密码</Checkbox>
+          </Form.Item>
         )}
         <Space>
           <Button type="primary" htmlType="submit" loading={busy} icon={<SaveOutlined />}>

@@ -8,6 +8,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"wwan-proxy/internal/traffic"
 )
 
 // Two buffers are held for the lifetime of every full-duplex tunnel. Keeping
@@ -23,6 +25,7 @@ var bufferPool = sync.Pool{New: func() any {
 type activityWriter struct {
 	io.Writer
 	counter *atomic.Uint64
+	usage   *atomic.Uint64
 	last    *atomic.Int64
 }
 
@@ -30,6 +33,9 @@ func (w *activityWriter) Write(p []byte) (int, error) {
 	n, err := w.Writer.Write(p)
 	if n > 0 {
 		w.counter.Add(uint64(n))
+		if w.usage != nil {
+			w.usage.Add(uint64(n))
+		}
 		w.last.Store(time.Now().UnixNano())
 	}
 	return n, err
@@ -39,7 +45,7 @@ func (w *activityWriter) Write(p []byte) (int, error) {
 // It uses pooled 32 KiB buffers and one shared idle watchdog. This avoids a
 // SetDeadline syscall on every Read and Write, which is especially expensive
 // when a TCP stream is passing through another SOCKS5 hop.
-func Bidirectional(client, upstream net.Conn, idle time.Duration, upload, download *atomic.Uint64) error {
+func Bidirectional(client, upstream net.Conn, idle time.Duration, upload, download *atomic.Uint64, flow *traffic.Flow) error {
 	if idle <= 0 {
 		idle = 5 * time.Minute
 	}
@@ -72,17 +78,21 @@ func Bidirectional(client, upstream net.Conn, idle time.Duration, upload, downlo
 	}()
 
 	errCh := make(chan error, 2)
-	copyOne := func(dst, src net.Conn, counter *atomic.Uint64) {
+	copyOne := func(dst, src net.Conn, counter, usage *atomic.Uint64) {
 		buffer := bufferPool.Get().(*[]byte)
-		_, err := io.CopyBuffer(&activityWriter{Writer: dst, counter: counter, last: &lastActivity}, src, *buffer)
+		// TCPConn.WriteTo would bypass the pool and allocate a second buffer
+		// when copying to our counting writer. Expose only the socket reader.
+		reader := struct{ io.Reader }{src}
+		_, err := io.CopyBuffer(&activityWriter{Writer: dst, counter: counter, usage: usage, last: &lastActivity}, reader, *buffer)
 		bufferPool.Put(buffer)
 		if closer, ok := dst.(interface{ CloseWrite() error }); ok {
 			_ = closer.CloseWrite()
 		}
 		errCh <- err
 	}
-	go copyOne(upstream, client, upload)
-	go copyOne(client, upstream, download)
+	uploadUsage, downloadUsage := flow.Counters()
+	go copyOne(upstream, client, upload, uploadUsage)
+	go copyOne(client, upstream, download, downloadUsage)
 	first := <-errCh
 	if first != nil {
 		_ = client.Close()

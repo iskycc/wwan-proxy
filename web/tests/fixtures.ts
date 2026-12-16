@@ -19,6 +19,7 @@ export interface Backend {
   sockets: WebSocketRoute[];
   settingsError: boolean;
   settingsDelay: number;
+  sendInitialFrame: boolean;
   push: () => void;
   errors: string[];
 }
@@ -49,11 +50,11 @@ export const test = base.extend<{ backend: Backend }>({
         log_level: 'WARN',
         log_retention_days: 30,
         session_lifetime: '24h',
+        vohive_password_set: true,
         vohive: {
           enabled: true,
           base_url: 'http://127.0.0.1:9999',
           username: 'admin',
-          password: 'vohive-password',
           consecutive_failures: 2,
           cooldown: '5m',
         },
@@ -88,6 +89,7 @@ export const test = base.extend<{ backend: Backend }>({
       sockets: [],
       settingsError: false,
       settingsDelay: 0,
+      sendInitialFrame: true,
       errors: [],
       push: () => {},
     };
@@ -147,13 +149,19 @@ export const test = base.extend<{ backend: Backend }>({
         if (backend.settingsDelay)
           await new Promise((resolve) => setTimeout(resolve, backend.settingsDelay));
         if (backend.settingsError) return reply({ error: 'settings unavailable' }, 500);
-        if (method === 'PUT')
+        if (method === 'PUT') {
+          const { vohive, clear_vohive_password, ...fields } = body;
+          const { password, ...publicVohive } = vohive;
           backend.settings = {
-            ...body,
+            ...fields,
+            vohive: publicVohive,
+            vohive_password_set:
+              !clear_vohive_password && (!!password || backend.settings.vohive_password_set),
             current_database_path: body.database_path,
             current_web_listen: body.web_listen,
             restart_required: true,
           };
+        }
         return reply(backend.settings);
       }
       if (url.pathname === '/api/interfaces')
@@ -210,6 +218,31 @@ export const test = base.extend<{ backend: Backend }>({
       }
       if (url.pathname === '/api/logs') return reply(logs);
       if (url.pathname === '/api/vohive/events') return reply(events);
+      if (url.pathname === '/api/overview') return reply(backend.overview);
+      if (url.pathname === '/api/stats/servers')
+        return reply(backend.overview.servers.map(({ id, name }) => ({ id, name })));
+      if (url.pathname === '/api/traffic') {
+        const destination = url.searchParams.get('group') === 'destination';
+        return reply({
+          rows: [
+            {
+              label: destination ? 'downloads.example.test' : '192.0.2.15',
+              upload_bytes: 1024,
+              download_bytes: 2048,
+            },
+            {
+              label: destination
+                ? ['a'.repeat(61), 'b'.repeat(61), 'c'.repeat(61), 'example', 'test'].join('.')
+                : '2001:db8:abcd:dcba:ffff:ffff:ffff:ffff',
+              upload_bytes: 512,
+              download_bytes: 1024,
+            },
+          ],
+          total: { upload_bytes: 1536, download_bytes: 3072 },
+          entries: 2,
+          other: false,
+        });
+      }
       if (url.pathname === '/api/stats/summary')
         return reply({
           upload_bytes: 1024,
@@ -235,7 +268,7 @@ export const test = base.extend<{ backend: Backend }>({
     });
     await page.routeWebSocket('**/api/ws', (socket) => {
       backend.sockets.push(socket);
-      socket.send(JSON.stringify(backend.overview));
+      if (backend.sendInitialFrame) socket.send(JSON.stringify(backend.overview));
       socket.onMessage((message) => {
         if (message === 'refresh') backend.push();
       });

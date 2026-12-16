@@ -18,6 +18,7 @@ const pages = [
   ['logs', '运行日志'],
   ['events', 'Vohive 事件'],
   ['statistics', '历史统计'],
+  ['traffic', '流量排行'],
   ['settings', '系统设置'],
 ];
 
@@ -281,6 +282,13 @@ for (const viewport of [
           ).toBeVisible();
         if (key === 'performance') await expect(page.locator('canvas').first()).toBeVisible();
         if (key === 'statistics') await expect(page.locator('canvas').first()).toBeVisible();
+        if (key === 'traffic') {
+          await expect(page.getByRole('cell', { name: '192.0.2.15', exact: true })).toBeVisible();
+          await page.getByRole('tab', { name: '目标网站' }).click();
+          await expect(
+            page.getByRole('cell', { name: 'downloads.example.test', exact: true }),
+          ).toBeVisible();
+        }
         if (key === 'logs' && viewport.width >= 1440) {
           const message = page.locator('.record-message').first();
           await expect(message).toBeInViewport({ ratio: 0.99 });

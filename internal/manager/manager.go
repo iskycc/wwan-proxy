@@ -14,6 +14,7 @@ import (
 	"wwan-proxy/internal/policy"
 	"wwan-proxy/internal/socks5"
 	"wwan-proxy/internal/store"
+	"wwan-proxy/internal/traffic"
 	"wwan-proxy/internal/vohive"
 )
 
@@ -44,8 +45,11 @@ type Manager struct {
 	vohiveHeartbeatCancel context.CancelFunc
 	vohiveHeartbeatWG     sync.WaitGroup
 
-	statsCancel context.CancelFunc
-	statsWG     sync.WaitGroup
+	statsCancel    context.CancelFunc
+	statsWG        sync.WaitGroup
+	traffic        *traffic.Recorder
+	trafficMu      sync.Mutex
+	pendingTraffic map[traffic.Key]traffic.Bytes
 
 	closed               bool
 	vohiveRecoveryCtx    context.Context
@@ -127,6 +131,7 @@ func New(ctx context.Context, st *store.Store, logger *slog.Logger) *Manager {
 		instances: make(map[int64]*instance), draining: make(map[*instance]context.CancelFunc),
 		metricCarry: make(map[int64]generationMetrics), retiringMetrics: make(map[int64]map[*instance]generationMetrics),
 		preflightDevice: defaultDevicePreflight,
+		traffic:         traffic.NewRecorder(time.Now()), pendingTraffic: make(map[traffic.Key]traffic.Bytes),
 	}
 	m.vohiveReload = m.Reload
 	m.vohivePostRestartSleep = func(ctx context.Context) error {
@@ -363,6 +368,9 @@ func (m *Manager) Close() {
 	m.vohiveHeartbeatWG.Wait()
 	m.vohiveRecoveryCancel()
 	m.vohiveRecoveryWG.Wait()
+	flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	m.flushTraffic(flushCtx, time.Now())
 }
 
 func (m *Manager) start(cfg config.Server) {
@@ -436,9 +444,11 @@ func (m *Manager) newInstance(cfg config.Server, limits *instanceLimits) *instan
 		limits.setMax(cfg)
 	}
 	srv := socks5.NewWithAllLimiters(cfg, m.log, limits.connections, limits.clients, limits.udpClients, limits.udpAssociations)
+	srv.SetTrafficRecorder(m.traffic)
 	var httpProxy *httpproxy.Server
 	if cfg.HTTPProxy.Enabled {
 		httpProxy = httpproxy.NewWithLimiters(cfg, m.log, srv.DialContext, limits.connections, limits.clients)
+		httpProxy.SetTrafficRecorder(m.traffic)
 	}
 	inst := &instance{
 		cfg: cfg, server: srv, httpProxy: httpProxy, ctx: ctx, cancel: cancel,

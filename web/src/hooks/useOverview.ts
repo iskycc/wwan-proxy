@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
+import { api } from '../lib/api';
 import type { Overview, TrafficPoint } from '../types';
 
 type Baseline = { generation: string; upload: number; download: number };
@@ -47,6 +48,7 @@ function sample(history: History, overview: Overview): History {
   const at = Date.parse(overview.sampled_at);
   if (!Number.isFinite(at)) return history;
   if (history.service && history.service !== overview.service_instance_id) history = emptyHistory();
+  if (history.service === overview.service_instance_id && at <= history.at) return history;
   history.service = overview.service_instance_id;
   history.points = history.points.filter((point) => point.at >= at - WINDOW && point.at <= at);
   const baselines: Record<string, Baseline> = {};
@@ -88,139 +90,215 @@ function sample(history: History, overview: Overview): History {
   return history;
 }
 
+const firstFrameTimeout = 2500;
+const streamIdleTimeout = 10000;
+const pollInterval = 5000;
+type Connection = 'connecting' | 'connected' | 'polling' | 'disconnected';
+type Timer = ReturnType<typeof setTimeout>;
+
 export function useOverview(enabled: boolean, username: string, onExpired: () => void) {
   const [overview, setOverview] = useState<Overview | null>(null);
   const [history, setHistory] = useState<TrafficPoint[]>([]);
-  const [connection, setConnection] = useState<'connecting' | 'connected' | 'disconnected'>(
-    'connecting',
-  );
-  const socketRef = useRef<WebSocket | null>(null);
-  const reconnectRef = useRef<() => void>(() => {});
-  const pending = useRef<{
-    promise: Promise<void>;
-    resolve: () => void;
-    reject: (error: Error) => void;
-    timer: ReturnType<typeof setTimeout>;
-  } | null>(null);
+  const [connection, setConnection] = useState<Connection>('connecting');
+  const refreshRef = useRef<() => Promise<void>>(() => Promise.resolve());
+
   useEffect(() => {
+    setOverview(null);
+    setConnection('connecting');
     if (!enabled) {
-      setOverview(null);
       setHistory([]);
       return;
     }
-    let stopped = false,
-      attempts = 0,
-      retry: ReturnType<typeof setTimeout> | undefined,
-      socket: WebSocket | null = null;
-    let samples = loadHistory(username),
-      lastSave = 0;
+    let samples = loadHistory(username);
     setHistory(samples.points);
-    const save = () => {
+    let lastSave = 0;
+    let latest: Overview | null = null;
+    let stopped = false,
+      fallback = false,
+      attempts = 0;
+    let socket: WebSocket | null = null,
+      request: AbortController | null = null;
+    let retry: Timer, silence: Timer, poll: Timer;
+    let pending: { promise: Promise<void>; finish: (error?: Error) => void } | null = null;
+
+    function save() {
       try {
         localStorage.setItem('wwan-control.traffic.' + username, JSON.stringify(samples));
       } catch {}
-    };
-    const settle = (error?: Error) => {
-      if (!pending.current) return;
-      clearTimeout(pending.current.timer);
-      error ? pending.current.reject(error) : pending.current.resolve();
-      pending.current = null;
-    };
-    const connect = () => {
+    }
+    function accept(value: Overview) {
+      if (
+        !value ||
+        !Array.isArray(value.servers) ||
+        !Array.isArray(value.instances) ||
+        !value.process ||
+        !value.service_instance_id ||
+        !Number.isFinite(Date.parse(value.sampled_at))
+      )
+        throw new Error('无法读取总览数据');
+      if (
+        latest?.service_instance_id === value.service_instance_id &&
+        Date.parse(value.sampled_at) < Date.parse(latest.sampled_at)
+      )
+        return;
+      latest = value;
+      setOverview(value);
+      samples = sample(samples, value);
+      setHistory([...samples.points]);
+      if (Date.now() - lastSave >= 3000) {
+        save();
+        lastSave = Date.now();
+      }
+    }
+    async function fetchOverview() {
+      if (stopped || request || !fallback) return;
+      clearTimeout(poll);
+      const current = new AbortController();
+      request = current;
+      const timeout = setTimeout(() => current.abort(), 6000);
+      try {
+        const value = await api<Overview>('/api/overview', { signal: current.signal });
+        if (request !== current || stopped) return;
+        accept(value);
+        setConnection('polling');
+        pending?.finish();
+      } catch (error) {
+        if (request !== current || stopped) return;
+        setConnection('disconnected');
+        pending?.finish(current.signal.aborted ? new Error('总览请求超时') : (error as Error));
+      } finally {
+        clearTimeout(timeout);
+        if (request === current) {
+          request = null;
+          if (!stopped && fallback) poll = setTimeout(fetchOverview, pollInterval);
+        }
+      }
+    }
+    function startFallback() {
+      if (stopped || fallback) return;
+      fallback = true;
+      setConnection('disconnected');
+      void fetchOverview();
+    }
+    function cancelHTTP() {
+      clearTimeout(poll);
+      request?.abort();
+      request = null;
+    }
+    function watchStream(timeout: number) {
+      clearTimeout(silence);
+      silence = setTimeout(() => {
+        startFallback();
+        // A socket can stay open indefinitely without delivering frames.
+        retry = setTimeout(connect, 30000);
+      }, timeout);
+    }
+    function disconnected() {
+      clearTimeout(silence);
+      startFallback();
+      clearTimeout(retry);
+      retry = setTimeout(connect, Math.min(1000 * 2 ** Math.min(attempts++, 5), 30000));
+    }
+    function connect() {
       if (stopped) return;
       clearTimeout(retry);
+      clearTimeout(silence);
       if (socket) {
         socket.onclose = null;
         socket.close();
+        socket = null;
       }
-      setConnection('connecting');
-      socket = new WebSocket(
-        (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/ws',
-      );
-      socketRef.current = socket;
+      if (!fallback) setConnection('connecting');
+      try {
+        socket = new WebSocket(
+          (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/api/ws',
+        );
+      } catch {
+        disconnected();
+        return;
+      }
       const current = socket;
-      current.onopen = () => {
-        if (!stopped && socket === current) {
-          attempts = 0;
-          setConnection('connected');
-        }
-      };
+      watchStream(firstFrameTimeout);
       current.onmessage = (event) => {
         if (stopped || socket !== current) return;
         try {
-          const value = JSON.parse(event.data) as Overview;
-          if (!Array.isArray(value.servers) || !Array.isArray(value.instances) || !value.process)
-            throw new Error('实时状态格式无效');
-          setOverview(value);
-          samples = sample(samples, value);
-          setHistory([...samples.points]);
-          if (Date.now() - lastSave >= 3000) {
-            save();
-            lastSave = Date.now();
-          }
-          settle();
+          accept(JSON.parse(event.data));
         } catch {
-          settle(new Error('无法读取实时状态，请刷新重试'));
+          startFallback();
+          return;
         }
+        clearTimeout(retry);
+        cancelHTTP();
+        fallback = false;
+        attempts = 0;
+        setConnection('connected');
+        watchStream(streamIdleTimeout);
+        pending?.finish();
       };
-      current.onerror = () => {};
       current.onclose = (event) => {
         if (stopped || socket !== current) return;
-        socketRef.current = null;
-        setConnection('disconnected');
+        socket = null;
         if (event.code === 1008) {
+          stopped = true;
+          clearTimeout(retry);
+          clearTimeout(silence);
+          cancelHTTP();
+          pending?.finish(new Error('登录会话已失效'));
           onExpired();
           return;
         }
-        retry = setTimeout(
-          connect,
-          [1000, 2000, 4000, 8000, 15000, 30000][Math.min(attempts++, 5)],
-        );
+        disconnected();
       };
+    }
+
+    refreshRef.current = () => {
+      if (stopped) return Promise.reject(new Error('实时连接已关闭'));
+      if (pending) return pending.promise;
+      let finish!: (error?: Error) => void;
+      const promise = new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(startFallback, firstFrameTimeout);
+        finish = (error) => {
+          clearTimeout(timer);
+          pending = null;
+          if (error) reject(error);
+          else resolve();
+        };
+      });
+      pending = { promise, finish };
+      if (!fallback && socket?.readyState === WebSocket.OPEN) {
+        try {
+          socket.send('refresh');
+        } catch {
+          startFallback();
+        }
+      } else if (fallback) {
+        // A background read may predate the edit that requested this refresh.
+        cancelHTTP();
+        void fetchOverview();
+      } else startFallback();
+      return promise;
     };
-    reconnectRef.current = connect;
-    const online = () => connect();
     const visible = () => {
-      if (
-        document.visibilityState === 'visible' &&
-        (!socketRef.current || socketRef.current.readyState === WebSocket.CLOSED)
-      )
-        connect();
+      if (document.visibilityState === 'visible' && !socket) connect();
     };
-    window.addEventListener('online', online);
+    window.addEventListener('online', connect);
     window.addEventListener('pagehide', save);
     document.addEventListener('visibilitychange', visible);
     connect();
     return () => {
       stopped = true;
       clearTimeout(retry);
+      clearTimeout(silence);
+      cancelHTTP();
       save();
-      socketRef.current = null;
-      if (socket) {
-        socket.onclose = null;
-        socket.close();
-      }
-      settle(new Error('实时连接已关闭'));
-      window.removeEventListener('online', online);
+      socket?.close();
+      pending?.finish(new Error('实时连接已关闭'));
+      refreshRef.current = () => Promise.resolve();
+      window.removeEventListener('online', connect);
       window.removeEventListener('pagehide', save);
       document.removeEventListener('visibilitychange', visible);
     };
   }, [enabled, username, onExpired]);
-  const refresh = useCallback(() => {
-    if (pending.current) return pending.current.promise;
-    let resolve!: () => void, reject!: (error: Error) => void;
-    const promise = new Promise<void>((yes, no) => {
-      resolve = yes;
-      reject = no;
-    });
-    const timer = setTimeout(() => {
-      pending.current = null;
-      reject(new Error('实时状态同步超时'));
-    }, 6000);
-    pending.current = { promise, resolve, reject, timer };
-    if (socketRef.current?.readyState === WebSocket.OPEN) socketRef.current.send('refresh');
-    else if (socketRef.current?.readyState !== WebSocket.CONNECTING) reconnectRef.current();
-    return promise;
-  }, []);
+  const refresh = useCallback(() => refreshRef.current(), []);
   return { overview, history, connection, refresh };
 }

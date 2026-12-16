@@ -1,11 +1,17 @@
 package manager
 
 import (
+	"context"
+	"database/sql"
+	"log/slog"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"wwan-proxy/internal/config"
 	"wwan-proxy/internal/httpproxy"
 	"wwan-proxy/internal/socks5"
+	"wwan-proxy/internal/store"
 )
 
 func TestStatsCollectorComputeDeltas(t *testing.T) {
@@ -214,5 +220,50 @@ func TestMetricHandoffKeepsCountersMonotonic(t *testing.T) {
 	}
 	if currentHTTP.TotalRequests != 29 || currentHTTP.UploadBytes != 3000 {
 		t.Fatalf("HTTP handoff totals=%+v", currentHTTP)
+	}
+}
+
+func TestStatsCollectorReplaysFailedMinutes(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "stats.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	cfg := config.Server{Name: "stats", Interface: "lo", Listen: "127.0.0.1:11092", Auth: config.Auth{Method: "none"}}
+	if err := st.SaveServer(ctx, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TRIGGER fail_stats BEFORE INSERT ON server_stats BEGIN SELECT RAISE(ABORT,'storage unavailable'); END`); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Minute)
+	m := &Manager{store: st, instances: map[int64]*instance{cfg.ID: {cfg: cfg, server: socks5.New(cfg, slog.Default()), startedAt: now}},
+		metricCarry: make(map[int64]generationMetrics)}
+	c := statsCollector{m: m, log: slog.Default(), last: make(map[int64]counterSnapshot), prune: now}
+	for i, amount := range []uint64{10, 15, 23} {
+		if i == 2 {
+			if _, err := db.Exec("DROP TRIGGER fail_stats"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m.metricCarry[cfg.ID] = generationMetrics{socks: socks5.MetricsSnapshot{TCPUploadBytes: amount}}
+		c.collect(ctx, now.Add(time.Duration(i)*time.Minute))
+	}
+	c.flush(ctx, now.Add(3*time.Minute))
+	rows, err := st.ListServerStats(ctx, store.ListServerStatsOptions{From: now, To: now.Add(3 * time.Minute)})
+	if err != nil || len(rows) != 3 {
+		t.Fatalf("rows = %+v, err = %v", rows, err)
+	}
+	for i, want := range []uint64{10, 5, 8} {
+		if rows[i].TCPUploadBytes != want || !rows[i].Bucket.Equal(now.Add(time.Duration(i)*time.Minute)) {
+			t.Errorf("minute %d = %+v, want %d upload bytes", i, rows[i], want)
+		}
 	}
 }

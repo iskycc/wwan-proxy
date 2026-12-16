@@ -50,6 +50,7 @@ type Server struct {
 	overviewCachedAt    time.Time
 	websocketSessionMu  sync.Mutex
 	websocketSessions   map[string]websocketSessionValidation
+	adminMu             sync.RWMutex // orders credential checks and session issuance with credential changes
 	configurationMu     sync.Mutex
 	logLevelSetter      interface{ SetLevel(string) error }
 	updates             updateController
@@ -100,6 +101,7 @@ func New(address string, st *store.Store, mgr *manager.Manager, logger *slog.Log
 	mux.HandleFunc("GET /api/stats/servers", s.statsServers)
 	mux.HandleFunc("GET /api/stats", s.stats)
 	mux.HandleFunc("GET /api/stats/summary", s.statsSummary)
+	mux.HandleFunc("GET /api/traffic", s.trafficRanking)
 	mux.HandleFunc("GET /api/health", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, http.StatusOK, map[string]any{"ok": true}) })
 	staticFS, _ := fs.Sub(assets, "static")
 	staticHandler, staticErr := newStaticAssetHandler(staticFS)

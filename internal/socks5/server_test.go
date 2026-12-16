@@ -11,6 +11,7 @@ import (
 
 	"wwan-proxy/internal/config"
 	"wwan-proxy/internal/policy"
+	"wwan-proxy/internal/traffic"
 )
 
 func TestConnect(t *testing.T) {
@@ -54,7 +55,7 @@ func TestRelayMetricsUpdateBeforeStreamEnds(t *testing.T) {
 	defer upstream.Close()
 
 	done := make(chan error, 1)
-	go func() { done <- srv.relayTCP(relayClient, relayUpstream, time.Minute) }()
+	go func() { done <- srv.relayTCP(relayClient, relayUpstream, time.Minute, traffic.Label{}) }()
 
 	upload := []byte("upload-while-open")
 	go func() { _, _ = client.Write(upload) }()
@@ -102,7 +103,7 @@ func TestGracefulCloseForceClosesTrackedUpstreamAtDeadline(t *testing.T) {
 		defer srv.wg.Done()
 		defer srv.track(relayClient, false)
 		defer srv.track(relayUpstream, false)
-		_ = srv.relayTCP(relayClient, relayUpstream, time.Minute)
+		_ = srv.relayTCP(relayClient, relayUpstream, time.Minute, traffic.Label{})
 	}()
 	// One direction ends cleanly while the upstream side remains silent. This
 	// used to leave relayTCP waiting until the full idle timeout.

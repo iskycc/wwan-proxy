@@ -63,6 +63,8 @@ func (s *Server) initializeAdmin(w http.ResponseWriter, r *http.Request) {
 		s.internalError(w, r, "hash administrator password", err)
 		return
 	}
+	s.adminMu.RLock()
+	defer s.adminMu.RUnlock()
 	if err := s.store.CreateAdmin(r.Context(), strings.TrimSpace(req.Username), hash); err != nil {
 		if errors.Is(err, store.ErrAlreadyInitialized) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
@@ -92,6 +94,8 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	s.adminMu.RLock()
+	defer s.adminMu.RUnlock()
 	admin, err := s.store.Admin(r.Context())
 	if err != nil {
 		s.limiter.failure(ip)

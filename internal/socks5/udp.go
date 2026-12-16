@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"wwan-proxy/internal/policy"
+	"wwan-proxy/internal/traffic"
 )
 
 const (
@@ -669,6 +670,12 @@ func (a *udpAssociation) sendToTargets(ctx context.Context, payload []byte, targ
 		}
 		a.server.metrics.udpUploadPackets.Add(1)
 		a.server.metrics.udpUploadBytes.Add(uint64(len(payload)))
+		if a.server.traffic != nil {
+			a.mu.RLock()
+			source := traffic.IP(a.clientAt)
+			a.mu.RUnlock()
+			a.server.traffic.Add(a.server.cfg.ID, source, traffic.IP(target), traffic.Bytes{Upload: uint64(len(payload))})
+		}
 		a.diagnostics.uploadPackets.Add(1)
 		a.lastUnix.Store(time.Now().UnixNano())
 		return true
@@ -744,6 +751,9 @@ func (a *udpAssociation) deliverResponse(from *net.UDPAddr, payload []byte) {
 	}
 	a.server.metrics.udpDownloadPackets.Add(1)
 	a.server.metrics.udpDownloadBytes.Add(uint64(len(payload)))
+	if a.server.traffic != nil {
+		a.server.traffic.Add(a.server.cfg.ID, traffic.IP(clientAt), traffic.IP(from), traffic.Bytes{Download: uint64(len(payload))})
+	}
 	a.diagnostics.downloadPackets.Add(1)
 	a.lastUnix.Store(time.Now().UnixNano())
 }

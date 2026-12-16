@@ -23,10 +23,23 @@ type counterSnapshot struct {
 // statsCollector records per-minute server statistics by diffing cumulative
 // counter snapshots from each server and persisting the deltas.
 type statsCollector struct {
-	m     *Manager
-	log   *slog.Logger
-	last  map[int64]counterSnapshot
-	prune time.Time
+	m       *Manager
+	log     *slog.Logger
+	last    map[int64]counterSnapshot // last committed counters per server
+	pending []statsBatch
+	prune   time.Time
+}
+
+type statsSample struct {
+	serverID int64
+	counters counterSnapshot
+	healthy  bool
+	latency  int64
+}
+
+type statsBatch struct {
+	bucket  time.Time
+	samples []statsSample
 }
 
 func (m *Manager) startStatsCollector() {
@@ -48,48 +61,48 @@ func (m *Manager) startStatsCollector() {
 func (c *statsCollector) run(ctx context.Context) {
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
-	c.collect(ctx)
+	trafficTicker := time.NewTicker(15 * time.Second)
+	defer trafficTicker.Stop()
+	c.pruneTraffic(ctx, time.Now())
+	c.collect(ctx, time.Now())
 	for {
 		select {
 		case <-ctx.Done():
+			if len(c.pending) != 0 {
+				flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				c.flush(flushCtx, time.Now())
+				cancel()
+			}
 			return
 		case <-ticker.C:
-			c.collect(ctx)
+			c.collect(ctx, time.Now())
+		case <-trafficTicker.C:
+			c.m.flushTraffic(ctx, time.Now())
 		}
 	}
 }
 
-func (c *statsCollector) collect(ctx context.Context) {
-	heartbeats, err := c.m.store.ListHeartbeats(ctx)
-	if err != nil {
-		c.log.Warn("failed to load heartbeats for stats collection", "error", err)
-		heartbeats = make(map[int64]store.Heartbeat)
-	}
-
+func (c *statsCollector) collect(ctx context.Context, now time.Time) {
 	snapshots := c.m.Snapshots()
-	rows := make([]store.ServerStats, 0, len(snapshots))
-	now := time.Now().UTC()
-	for _, snap := range snapshots {
-		cur := counterSnapshot{
-			startedAt:   snap.StartedAt,
-			metrics:     snap.Metrics,
-			httpMetrics: snap.HTTPMetrics,
+	if len(snapshots) > 0 {
+		heartbeats, err := c.m.store.ListHeartbeats(ctx)
+		if err != nil {
+			c.log.Warn("failed to load heartbeats for stats collection", "error", err)
 		}
-		prev := c.last[snap.ID]
-		hb := heartbeats[snap.ID]
-		active := snap.Metrics.ActiveConnections + snap.HTTPMetrics.ActiveRequests
-		row := computeStatsDelta(snap.ID, cur, prev, active, hb.Healthy, hb.LatencyMS)
-		row.Bucket = now.Truncate(time.Minute)
-		row.InstanceStartedAt = snap.StartedAt
-		rows = append(rows, row)
-		c.last[snap.ID] = cur
+		batch := statsBatch{bucket: now.UTC().Truncate(time.Minute), samples: make([]statsSample, 0, len(snapshots))}
+		for _, snap := range snapshots {
+			hb := heartbeats[snap.ID]
+			batch.samples = append(batch.samples, statsSample{
+				serverID: snap.ID, healthy: hb.Healthy, latency: hb.LatencyMS,
+				counters: counterSnapshot{startedAt: snap.StartedAt, metrics: snap.Metrics, httpMetrics: snap.HTTPMetrics},
+			})
+		}
+		c.pending = append(c.pending, batch)
 	}
+	c.flush(ctx, now)
 
-	if err := c.m.store.SaveServerStats(ctx, rows); err != nil {
-		c.log.Warn("failed to save server stats", "error", err)
-	}
-
-	if time.Since(c.prune) >= time.Hour {
+	if now.Sub(c.prune) >= time.Hour {
+		c.pruneTraffic(ctx, now)
 		n, err := c.m.store.PruneServerStats(ctx, statsRetention)
 		if err != nil {
 			c.log.Warn("failed to prune server stats", "error", err)
@@ -111,6 +124,36 @@ func (c *statsCollector) collect(ctx context.Context) {
 			}
 		}
 		c.prune = now
+	}
+}
+
+// Replay samples in order so each delta retains its original minute. A failed
+// write leaves both the batch and its baseline intact for the next attempt.
+func (c *statsCollector) flush(ctx context.Context, now time.Time) {
+	cutoff := now.Add(-statsRetention)
+	for len(c.pending) > 0 {
+		batch := c.pending[0]
+		if !batch.bucket.Before(cutoff) {
+			rows := make([]store.ServerStats, 0, len(batch.samples))
+			for _, sample := range batch.samples {
+				cur := sample.counters
+				active := cur.metrics.ActiveConnections + cur.httpMetrics.ActiveRequests
+				row := computeStatsDelta(sample.serverID, cur, c.last[sample.serverID], active, sample.healthy, sample.latency)
+				row.Bucket, row.InstanceStartedAt = batch.bucket, cur.startedAt
+				rows = append(rows, row)
+			}
+			if err := c.m.store.SaveServerStats(ctx, rows); err != nil {
+				c.log.Warn("failed to save server stats; retaining samples for retry", "bucket", batch.bucket, "pending_minutes", len(c.pending), "error", err)
+				return
+			}
+		}
+		// Expired samples are also consumed so old traffic cannot be assigned
+		// to the first minute still inside the retention window.
+		for _, sample := range batch.samples {
+			c.last[sample.serverID] = sample.counters
+		}
+		c.pending[0] = statsBatch{}
+		c.pending = c.pending[1:]
 	}
 }
 

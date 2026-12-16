@@ -3,7 +3,6 @@ package store
 import (
 	"context"
 	"fmt"
-	"strings"
 	"time"
 )
 
@@ -38,198 +37,108 @@ type ListServerStatsOptions struct {
 	Step     string // "minute", "hour", or "day"
 }
 
-// SaveServerStats inserts all rows in a single statement. It ignores any
-// caller-provided CreatedAt and sets created_at to the current UTC time.
+// SaveServerStats commits a sample batch atomically. An exit may have been
+// deleted between sampling and a retry, in which case its history is gone too.
 func (s *Store) SaveServerStats(ctx context.Context, rows []ServerStats) error {
 	if len(rows) == 0 {
 		return nil
 	}
-
-	now := time.Now().UTC()
-	placeholders := make([]string, 0, len(rows))
-	args := make([]any, 0, len(rows)*17)
-	for _, r := range rows {
-		placeholders = append(placeholders, "(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)")
-		args = append(args,
-			r.ServerID,
-			r.Bucket.UTC().Format(time.RFC3339),
-			r.TCPUploadBytes,
-			r.TCPDownloadBytes,
-			r.UDPUploadBytes,
-			r.UDPDownloadBytes,
-			r.HTTPUploadBytes,
-			r.HTTPDownloadBytes,
-			r.TotalConnections,
-			r.ConnectionErrors,
-			r.TotalRequests,
-			r.RequestErrors,
-			r.ActiveConnections,
-			r.HeartbeatLatencyMs,
-			boolInt(r.HeartbeatHealthy),
-			r.InstanceStartedAt.UTC().Format(time.RFC3339Nano),
-			now.Format(time.RFC3339Nano),
-		)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
 	}
-
-	stmt := `INSERT INTO server_stats(
-		server_id, bucket,
-		tcp_upload_bytes, tcp_download_bytes,
-		udp_upload_bytes, udp_download_bytes,
-		http_upload_bytes, http_download_bytes,
-		total_connections, connection_errors,
-		total_requests, request_errors,
-		active_connections, heartbeat_latency_ms, heartbeat_healthy,
-		instance_started_at, created_at
-	) VALUES ` + strings.Join(placeholders, ",")
-
-	_, err := s.db.ExecContext(ctx, stmt, args...)
-	return err
+	defer tx.Rollback()
+	insert, err := tx.PrepareContext(ctx, `INSERT INTO server_stats(
+		server_id, bucket, tcp_upload_bytes, tcp_download_bytes, udp_upload_bytes, udp_download_bytes,
+		http_upload_bytes, http_download_bytes, total_connections, connection_errors, total_requests,
+		request_errors, active_connections, heartbeat_latency_ms, heartbeat_healthy, instance_started_at, created_at
+	) SELECT id,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? FROM server_configs WHERE id=?`)
+	if err != nil {
+		return err
+	}
+	defer insert.Close()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, r := range rows {
+		_, err := insert.ExecContext(ctx, r.Bucket.UTC().Truncate(time.Minute).Format(time.RFC3339),
+			r.TCPUploadBytes, r.TCPDownloadBytes, r.UDPUploadBytes, r.UDPDownloadBytes,
+			r.HTTPUploadBytes, r.HTTPDownloadBytes, r.TotalConnections, r.ConnectionErrors,
+			r.TotalRequests, r.RequestErrors, r.ActiveConnections, r.HeartbeatLatencyMs, boolInt(r.HeartbeatHealthy),
+			r.InstanceStartedAt.UTC().Format(time.RFC3339Nano), now, r.ServerID)
+		if err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
-// ListServerStats returns rows in the requested time range, optionally filtered
-// by server_id, ordered by bucket ascending. When Step is "hour" or "day",
-// per-minute rows are aggregated in Go.
-func (s *Store) ListServerStats(ctx context.Context, opts ListServerStatsOptions) ([]ServerStats, error) {
-	if opts.Step == "" {
-		opts.Step = "minute"
+// Several samples can share an exit and minute after a restart. Traffic is
+// additive, but each exit contributes only its highest gauge to a minute.
+// Keep the indexed range available to both aggregates without copying all rows.
+func statsQuery(serverID int64, from, to time.Time) (string, []any) {
+	if to.IsZero() {
+		to = time.Now()
 	}
+	if from.IsZero() {
+		from = to.Add(-24 * time.Hour)
+	}
+	where := "bucket >= ? AND bucket <= ?"
+	args := []any{from.UTC().Format(time.RFC3339), to.UTC().Format(time.RFC3339)}
+	if serverID != 0 {
+		where += " AND server_id = ?"
+		args = append(args, serverID)
+	}
+	return `WITH samples AS NOT MATERIALIZED (SELECT * FROM server_stats WHERE ` + where + `),
+		exit_activity AS (
+			SELECT bucket, MAX(active_connections) AS active FROM samples GROUP BY bucket, server_id
+		), minute_activity AS (
+			SELECT bucket, SUM(active) AS active FROM exit_activity GROUP BY bucket
+		) `, args
+}
+
+// ListServerStats returns one combined point per UTC period in ascending order.
+func (s *Store) ListServerStats(ctx context.Context, opts ListServerStatsOptions) ([]ServerStats, error) {
+	period := "bucket"
 	switch opts.Step {
-	case "minute", "hour", "day":
-		// ok
+	case "", "minute":
+	case "hour":
+		period = "substr(bucket,1,13) || ':00:00Z'"
+	case "day":
+		period = "substr(bucket,1,10) || 'T00:00:00Z'"
 	default:
 		return nil, fmt.Errorf("unsupported step: %q", opts.Step)
 	}
-	now := time.Now().UTC()
-	if opts.To.IsZero() {
-		opts.To = now
-	}
-	if opts.From.IsZero() {
-		opts.From = opts.To.Add(-24 * time.Hour)
-	}
-
-	fromStr := opts.From.UTC().Format(time.RFC3339)
-	toStr := opts.To.UTC().Format(time.RFC3339)
-	args := []any{fromStr, toStr}
-	stmt := `SELECT id, server_id, bucket,
-		tcp_upload_bytes, tcp_download_bytes,
-		udp_upload_bytes, udp_download_bytes,
-		http_upload_bytes, http_download_bytes,
-		total_connections, connection_errors,
-		total_requests, request_errors,
-		active_connections, heartbeat_latency_ms, heartbeat_healthy,
-		instance_started_at, created_at
-	FROM server_stats
-	WHERE bucket >= ? AND bucket <= ?`
-	if opts.ServerID != 0 {
-		stmt += " AND server_id = ?"
-		args = append(args, opts.ServerID)
-	}
-	stmt += " ORDER BY bucket ASC"
-
-	rows, err := s.db.QueryContext(ctx, stmt, args...)
+	query, args := statsQuery(opts.ServerID, opts.From, opts.To)
+	rows, err := s.db.QueryContext(ctx, query+`
+		SELECT traffic.*, peaks.active FROM (
+			SELECT `+period+` AS period,
+				SUM(tcp_upload_bytes), SUM(tcp_download_bytes), SUM(udp_upload_bytes), SUM(udp_download_bytes),
+				SUM(http_upload_bytes), SUM(http_download_bytes), SUM(total_connections), SUM(connection_errors),
+				SUM(total_requests), SUM(request_errors),
+				CAST(AVG(heartbeat_latency_ms) AS INTEGER), MAX(heartbeat_healthy)
+			FROM samples GROUP BY period
+		) AS traffic JOIN (
+			SELECT `+period+` AS period, MAX(active) AS active FROM minute_activity GROUP BY period
+		) AS peaks USING(period) ORDER BY period`, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-
-	var raw []ServerStats
+	var points []ServerStats
 	for rows.Next() {
-		var st ServerStats
-		var bucket, started, created string
-		var healthy int
-		if err := rows.Scan(
-			&st.ID, &st.ServerID, &bucket,
-			&st.TCPUploadBytes, &st.TCPDownloadBytes,
-			&st.UDPUploadBytes, &st.UDPDownloadBytes,
-			&st.HTTPUploadBytes, &st.HTTPDownloadBytes,
-			&st.TotalConnections, &st.ConnectionErrors,
-			&st.TotalRequests, &st.RequestErrors,
-			&st.ActiveConnections, &st.HeartbeatLatencyMs, &healthy,
-			&started, &created,
-		); err != nil {
+		st := ServerStats{ServerID: opts.ServerID}
+		var bucket string
+		if err := rows.Scan(&bucket, &st.TCPUploadBytes, &st.TCPDownloadBytes, &st.UDPUploadBytes, &st.UDPDownloadBytes,
+			&st.HTTPUploadBytes, &st.HTTPDownloadBytes, &st.TotalConnections, &st.ConnectionErrors, &st.TotalRequests,
+			&st.RequestErrors, &st.HeartbeatLatencyMs, &st.HeartbeatHealthy, &st.ActiveConnections); err != nil {
 			return nil, err
 		}
 		st.Bucket, err = time.Parse(time.RFC3339, bucket)
 		if err != nil {
 			return nil, err
 		}
-		st.InstanceStartedAt, err = time.Parse(time.RFC3339Nano, started)
-		if err != nil {
-			return nil, err
-		}
-		st.CreatedAt, err = time.Parse(time.RFC3339Nano, created)
-		if err != nil {
-			return nil, err
-		}
-		st.HeartbeatHealthy = healthy != 0
-		raw = append(raw, st)
+		points = append(points, st)
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-
-	if opts.Step == "minute" {
-		return raw, nil
-	}
-	return aggregateStatsByStep(raw, opts.Step), nil
-}
-
-func aggregateStatsByStep(raw []ServerStats, step string) []ServerStats {
-	if len(raw) == 0 {
-		return nil
-	}
-
-	var trunc func(time.Time) time.Time
-	switch step {
-	case "hour":
-		trunc = func(t time.Time) time.Time { return t.Truncate(time.Hour) }
-	case "day":
-		trunc = func(t time.Time) time.Time { return t.Truncate(24 * time.Hour) }
-	default:
-		return raw
-	}
-
-	type agg struct {
-		ServerStats
-		count int
-	}
-
-	var out []ServerStats
-	var cur *agg
-	for _, r := range raw {
-		tb := trunc(r.Bucket)
-		if cur == nil || !cur.Bucket.Equal(tb) {
-			if cur != nil {
-				cur.HeartbeatLatencyMs /= int64(cur.count)
-				out = append(out, cur.ServerStats)
-			}
-			cur = &agg{ServerStats: r, count: 1}
-			cur.Bucket = tb
-			continue
-		}
-
-		cur.TCPUploadBytes += r.TCPUploadBytes
-		cur.TCPDownloadBytes += r.TCPDownloadBytes
-		cur.UDPUploadBytes += r.UDPUploadBytes
-		cur.UDPDownloadBytes += r.UDPDownloadBytes
-		cur.HTTPUploadBytes += r.HTTPUploadBytes
-		cur.HTTPDownloadBytes += r.HTTPDownloadBytes
-		cur.TotalConnections += r.TotalConnections
-		cur.ConnectionErrors += r.ConnectionErrors
-		cur.TotalRequests += r.TotalRequests
-		cur.RequestErrors += r.RequestErrors
-		if r.ActiveConnections > cur.ActiveConnections {
-			cur.ActiveConnections = r.ActiveConnections
-		}
-		cur.HeartbeatHealthy = cur.HeartbeatHealthy || r.HeartbeatHealthy
-		cur.HeartbeatLatencyMs += r.HeartbeatLatencyMs
-		cur.count++
-	}
-	if cur != nil {
-		cur.HeartbeatLatencyMs /= int64(cur.count)
-		out = append(out, cur.ServerStats)
-	}
-	return out
+	return points, rows.Err()
 }
 
 // ServerStatsSummary is a rolled-up view of server statistics over a range.
@@ -247,27 +156,9 @@ type ServerStatsSummary struct {
 // range. When from or to are zero, the last 24 hours are used.
 func (s *Store) ServerStatsSummary(ctx context.Context, serverID int64, from, to time.Time) (ServerStatsSummary, error) {
 	var sum ServerStatsSummary
-	now := time.Now().UTC()
-	if to.IsZero() {
-		to = now
-	}
-	if from.IsZero() {
-		from = to.Add(-24 * time.Hour)
-	}
-
-	fromStr := from.UTC().Format(time.RFC3339)
-	toStr := to.UTC().Format(time.RFC3339)
-
-	args := []any{fromStr, toStr}
-	where := `WHERE bucket >= ? AND bucket <= ?`
-	if serverID != 0 {
-		where += ` AND server_id = ?`
-		args = append(args, serverID)
-	}
-
+	query, args := statsQuery(serverID, from, to)
 	var totalConn, totalReq, connErr, reqErr uint64
-	var healthyBuckets int
-	err := s.db.QueryRowContext(ctx, `
+	err := s.db.QueryRowContext(ctx, query+`
 		SELECT
 			COALESCE(SUM(tcp_upload_bytes + udp_upload_bytes + http_upload_bytes), 0),
 			COALESCE(SUM(tcp_download_bytes + udp_download_bytes + http_download_bytes), 0),
@@ -276,20 +167,19 @@ func (s *Store) ServerStatsSummary(ctx context.Context, serverID int64, from, to
 			COALESCE(SUM(connection_errors), 0),
 			COALESCE(SUM(request_errors), 0),
 			COALESCE(CAST(AVG(heartbeat_latency_ms) AS INTEGER), 0),
-			COALESCE(MAX(active_connections), 0),
-			COUNT(*),
-			COALESCE(SUM(heartbeat_healthy), 0)
-		FROM server_stats `+where, args...,
+			COALESCE((SELECT MAX(active) FROM minute_activity), 0),
+			COUNT(DISTINCT bucket),
+			COUNT(DISTINCT CASE WHEN heartbeat_healthy THEN bucket END)
+		FROM samples`, args...,
 	).Scan(
 		&sum.UploadBytes, &sum.DownloadBytes,
 		&totalConn, &totalReq, &connErr, &reqErr,
 		&sum.AvgLatencyMs, &sum.PeakActiveConnections,
-		&sum.TotalBuckets, &healthyBuckets,
+		&sum.TotalBuckets, &sum.HealthyBuckets,
 	)
 	if err != nil {
 		return sum, err
 	}
-	sum.HealthyBuckets = healthyBuckets
 
 	denom := totalConn + totalReq
 	if denom == 0 {

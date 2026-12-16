@@ -229,3 +229,153 @@ test('手机导航、配置弹窗和主题切换可用且页面不横向溢出',
     true,
   );
 });
+
+test('首帧未到时直接加载历史统计和出口列表', async ({ page, backend }) => {
+  backend.sendInitialFrame = false;
+  await page.route('**/api/overview', (route) => route.fulfill({ status: 503, body: '{}' }));
+  await page.goto('/#statistics');
+  await expect(page.getByText('98.00%', { exact: true })).toBeVisible();
+  await page.getByLabel('统计出口').click();
+  await page.locator('.ant-select-item-option-content').getByText('移动网络 01').click();
+  await expect
+    .poll(() =>
+      backend.requests.some(
+        ({ path }) => path.startsWith('/api/stats?') && path.includes('server_id=1'),
+      ),
+    )
+    .toBe(true);
+});
+
+test('实时推送中断时用 HTTP 刷新，推送恢复后丢弃旧响应并停止轮询', async ({ page, backend }) => {
+  await page.clock.install();
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: '编辑 移动网络 01' })).toBeVisible();
+  expect(backend.requests.filter(({ path }) => path === '/api/overview')).toHaveLength(0);
+  backend.sendInitialFrame = false;
+  backend.overview.servers[0].name = 'HTTP 自动同步';
+  backend.sockets[0].close({ code: 1011, reason: 'stream unavailable' });
+  await expect(page.getByRole('button', { name: '编辑 HTTP 自动同步' })).toBeVisible();
+  backend.overview.servers[0].name = 'HTTP 定时更新';
+  await page.clock.fastForward(5100);
+  await expect(page.getByRole('button', { name: '编辑 HTTP 定时更新' })).toBeVisible();
+  backend.overview.servers[0].name = 'HTTP 手动刷新';
+  await page.getByRole('button', { name: '刷新实时状态' }).click();
+  await expect(page.getByRole('button', { name: '编辑 HTTP 手动刷新' })).toBeVisible();
+
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let requests = 0;
+  await page.route('**/api/overview', async (route) => {
+    const body = JSON.stringify(backend.overview);
+    requests++;
+    await hold;
+    await route.fulfill({ contentType: 'application/json', body });
+  });
+  await page.getByRole('button', { name: '刷新实时状态' }).click();
+  await expect.poll(() => requests).toBe(1);
+  backend.overview.servers[0].name = '实时推送恢复';
+  backend.push();
+  await expect(page.getByRole('button', { name: '编辑 实时推送恢复' })).toBeVisible();
+  release();
+  await page.clock.fastForward(5500);
+  await expect(page.getByRole('button', { name: '编辑 实时推送恢复' })).toBeVisible();
+  expect(requests).toBe(1);
+});
+
+test('WebSocket 首帧超时后通过 HTTP 加载总览并处理会话失效', async ({ page, backend }) => {
+  backend.sendInitialFrame = false;
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: '编辑 移动网络 01' })).toBeVisible();
+  expect(backend.requests.some(({ path }) => path === '/api/overview')).toBe(true);
+  await page.route('**/api/overview', (route) => route.fulfill({ status: 401, body: '{}' }));
+  await page.getByRole('button', { name: '刷新实时状态' }).click();
+  await expect(page.getByRole('heading', { name: '欢迎回来' })).toBeVisible();
+});
+
+test('连接保持打开但停止推送时，手动刷新能取得修改后的总览', async ({ page, backend }) => {
+  await page.clock.install();
+  await page.goto('/');
+  await expect(page.getByRole('button', { name: '编辑 移动网络 01' })).toBeVisible();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let requests = 0;
+  await page.route('**/api/overview', async (route) => {
+    const body = JSON.stringify(backend.overview);
+    if (++requests === 1) await hold;
+    await route.fulfill({ contentType: 'application/json', body });
+  });
+  await page.clock.fastForward(10100);
+  await expect.poll(() => requests).toBe(1);
+  backend.overview.servers[0].name = '修改后的出口';
+  await page.getByRole('button', { name: '刷新实时状态' }).click();
+  await expect(page.getByRole('button', { name: '编辑 修改后的出口' })).toBeVisible();
+  release();
+  expect(requests).toBe(2);
+});
+
+test('流量排行可切换来源 IP、目标网站、出口与时段', async ({ page, backend }) => {
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await page.goto('/');
+  await page.getByRole('menuitem', { name: '流量排行' }).click();
+  await expect(page.getByRole('cell', { name: '192.0.2.15', exact: true })).toBeVisible();
+  await expect(page.getByLabel('总流量：4.50 KB')).toBeVisible();
+  await page.getByRole('tab', { name: '目标网站' }).click();
+  await expect(
+    page.getByRole('cell', { name: 'downloads.example.test', exact: true }),
+  ).toBeVisible();
+  await page.getByText('7 天', { exact: true }).click();
+  await page.getByLabel('流量统计出口').click();
+  await page
+    .locator('.ant-select-dropdown:visible')
+    .getByText('移动网络 01', { exact: true })
+    .click();
+  const path = '/api/traffic?group=destination&range=7d&server_id=1';
+  await expect
+    .poll(() => backend.requests.filter((request) => request.path === path).length)
+    .toBe(1);
+  await page.getByRole('button', { name: '刷新流量' }).click();
+  await expect
+    .poll(() => backend.requests.filter((request) => request.path === path).length)
+    .toBe(2);
+  await expect(
+    page.getByRole('cell', { name: 'downloads.example.test', exact: true }),
+  ).toBeVisible();
+});
+
+test('流量排行等当前查询完成后才安排自动刷新', async ({ page, backend }) => {
+  await page.clock.install();
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let requests = 0;
+  await page.route('**/api/traffic?*', async (route) => {
+    if (++requests > 1) return route.fallback();
+    await hold;
+    await route.fulfill({
+      json: {
+        rows: [{ label: '192.0.2.128', upload_bytes: 10, download_bytes: 20 }],
+        total: { upload_bytes: 10, download_bytes: 20 },
+        entries: 1,
+        other: false,
+      },
+    });
+  });
+  const query = '/api/traffic?group=source&range=24h';
+  try {
+    await page.goto('/#traffic');
+    await expect.poll(() => requests).toBe(1);
+    await page.clock.fastForward(16000);
+  } finally {
+    release();
+  }
+  await expect(page.getByRole('cell', { name: '192.0.2.128', exact: true })).toBeVisible();
+  expect(requests).toBe(1);
+  await page.clock.fastForward(16000);
+  await expect(page.getByRole('cell', { name: '192.0.2.15', exact: true })).toBeVisible();
+  expect(backend.requests.some(({ path }) => path === query)).toBe(true);
+});

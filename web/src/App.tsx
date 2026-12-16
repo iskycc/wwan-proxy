@@ -30,6 +30,7 @@ import {
   MenuFoldOutlined,
   MenuOutlined,
   MenuUnfoldOutlined,
+  PieChartOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyOutlined,
@@ -50,6 +51,7 @@ const PerformancePage = lazy(() => import('./pages/PerformancePage'));
 const LogsPage = lazy(() => import('./pages/LogsPage'));
 const EventsPage = lazy(() => import('./pages/EventsPage'));
 const StatisticsPage = lazy(() => import('./pages/StatisticsPage'));
+const TrafficPage = lazy(() => import('./pages/TrafficPage'));
 const SettingsPage = lazy(() => import('./pages/SettingsPage'));
 const pages = [
   {
@@ -89,6 +91,12 @@ const pages = [
     description: '查看最近七天的流量与连接趋势',
   },
   {
+    key: 'traffic',
+    label: '流量排行',
+    icon: <PieChartOutlined />,
+    description: '查询客户端 IP 与目标网站的流量用量',
+  },
+  {
     key: 'settings',
     label: '系统设置',
     icon: <SettingOutlined />,
@@ -107,6 +115,7 @@ function Dashboard() {
     session.session?.username || '',
     session.expire,
   );
+  const syncLabel = live.connection === 'polling' ? 'HTTP 定时刷新' : '正在连接';
   const [page, setPage] = useState<PageKey>(currentPage),
     [collapsed, setCollapsed] = useState(false),
     [menuOpen, setMenuOpen] = useState(false);
@@ -218,7 +227,7 @@ function Dashboard() {
             <div className="sider-status">
               <Badge
                 status={live.connection === 'connected' ? 'success' : 'processing'}
-                text={live.connection === 'connected' ? '实时服务在线' : '正在连接'}
+                text={live.connection === 'connected' ? '实时服务在线' : syncLabel}
               />
               <small>
                 {overview ? '已运行 ' + duration(overview.uptime_seconds) : '等待同步状态'}
@@ -267,7 +276,7 @@ function Dashboard() {
               <Badge
                 className="connection-badge"
                 status={live.connection === 'connected' ? 'success' : 'warning'}
-                text={live.connection === 'connected' ? '实时在线' : '重新连接中'}
+                text={live.connection === 'connected' ? '实时在线' : syncLabel}
               />
             )}
             <ThemeSelect />
@@ -340,7 +349,7 @@ function Dashboard() {
             <Alert
               showIcon
               type="warning"
-              title="实时连接已断开，正在自动重连。当前显示最近一次同步的数据。"
+              title="正在重新同步总览，连接恢复后会自动更新。"
               className="form-alert"
             />
           )}
@@ -356,14 +365,16 @@ function Dashboard() {
                 refreshSession={session.refresh}
                 onExpired={session.expire}
               />
+            ) : page === 'statistics' ? (
+              <StatisticsPage servers={overview?.servers} />
+            ) : page === 'traffic' ? (
+              <TrafficPage servers={overview?.servers} />
             ) : !overview ? (
               <CardSkeleton />
             ) : page === 'configuration' ? (
               <ConnectionsPage overview={overview} onEdit={edit} onChanged={changed} />
             ) : page === 'performance' ? (
               <PerformancePage overview={overview} history={live.history} />
-            ) : page === 'statistics' ? (
-              <StatisticsPage servers={overview.servers} />
             ) : (
               <OverviewPage overview={overview} onEdit={edit} />
             )}

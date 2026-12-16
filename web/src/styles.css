@@ -405,6 +405,17 @@ textarea {
 .record-component {
   font-size: 12px;
 }
+.traffic-rank-label {
+  overflow-wrap: anywhere;
+}
+.traffic-rank-volume {
+  display: block;
+  font-variant-numeric: tabular-nums;
+}
+.traffic-rank-metadata {
+  display: block;
+  margin-bottom: 12px;
+}
 .statistics-toolbar > .ant-btn {
   margin-left: auto;
 }
